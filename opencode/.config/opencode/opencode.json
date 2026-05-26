@@ -1,0 +1,285 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoupdate": false,
+  "default_agent": "Normal",
+  "permission": {
+    "edit": "ask",
+    "write": "ask",
+    "external_directory": "ask"
+  },
+  "tools": {
+    "*": false,
+    "edit": true,
+    "write": true,
+    "read": true,
+    "todowrite": true,
+    "todoread": true,
+    "tools_web_*": false,
+    "tools_cli_*": true,
+    "tools_ask_*": true,
+    "tools_thoughts_*": true,
+    "tools_gh_*": true,
+    "tools_review_*": false,
+    "playwriter_*": true
+  },
+  "agent": {
+    "Normal": {
+      "prompt": "{file:./sysprompt.md}",
+      "model": "anthropic/claude-opus-4-6",
+      "mode": "primary"
+    },
+    "NormalOpenAI": {
+      "prompt": "{file:./sysprompt_gpt54.md}",
+      "model": "openai-proxy/gpt-5.4",
+      "mode": "primary"
+    },
+    "OrchestratorClaude": {
+      "prompt": "{file:./orchestrator_sysprompt.md}",
+      "model": "anthropic/claude-opus-4-6",
+      "mode": "primary",
+      "permission": {
+        "*": "deny",
+        "edit": "ask",
+        "orchestrator_*": "allow",
+        "read": "allow",
+        "todowrite": "allow"
+      }
+    },
+    "OrchestratorOpenAI": {
+      "prompt": "{file:./orchestrator_sysprompt_gpt54.md}",
+      "model": "openai-proxy/gpt-5.4",
+      "mode": "primary",
+      "permission": {
+        "*": "deny",
+        "edit": "ask",
+        "orchestrator_*": "allow",
+        "read": "allow",
+        "todowrite": "allow"
+      }
+    },
+    "Bash": {
+      "prompt": "{file:./sysprompt.md}",
+      "mode": "primary",
+      "permission": {
+        "bash": {
+          "*": "ask",
+          "cd*": "allow",
+          "ls*": "allow",
+          "find*": "allow",
+          "cat*": "allow",
+          "grep*": "allow",
+          "head*": "allow",
+          "tail*": "allow",
+          "echo*": "allow",
+          "wc*": "allow",
+          "tree*": "allow",
+          "jq*": "allow",
+          "gh*": "allow",
+          "pwd": "allow",
+          "which*": "allow",
+          "cargo check*": "allow",
+          "cargo test*": "allow",
+          "cargo run*": "allow",
+          "cargo clippy*": "allow",
+          "cargo fmt*": "allow",
+          "cargo tree": "allow",
+          "cargo metadata": "allow",
+          "cargo --version": "allow",
+          "cargo build*": "allow",
+          "cargo expand*": "allow",
+          "rustc --version": "allow",
+          "rustup show": "allow",
+          "make*": "allow",
+          "just*": "allow",
+          "git status*": "allow",
+          "git add*": "allow",
+          "git log*": "allow",
+          "git diff*": "allow",
+          "git branch*": "allow",
+          "git remote -v": "allow",
+          "git show*": "allow",
+          "git blame*": "allow",
+          "git grep*": "allow",
+          "aws s3 ls*": "allow",
+          "aws ec2 describe-*": "allow",
+          "aws lambda list-*": "allow",
+          "aws cloudformation describe-*": "allow",
+          "aws --version": "allow",
+          "aws configure list*": "allow",
+          "tofu validate*": "allow",
+          "tofu plan*": "allow",
+          "tofu fmt*": "allow",
+          "tfsec*": "allow"
+        }
+      }
+    },
+    "Playwright": {
+      "disable": true
+    },
+    "Linear": {
+      "permission": {
+        "tools_linear_*": "allow"
+      }
+    },
+    "Web": {
+      "permission": {
+        "tools_web_*": "allow"
+      }
+    },
+    "ReviewClaude": {
+      "prompt": "{file:./review_sysprompt.md}",
+      "model": "anthropic/claude-opus-4-6",
+      "mode": "primary",
+      "permission": {
+        "*": "deny",
+        "tools_review_*": "allow",
+        "read": "allow",
+        "tools_cli_just_execute": "allow",
+        "tools_cli_ls": "allow",
+        "tools_cli_grep": "allow",
+        "tools_cli_glob": "allow",
+        "tools_thoughts_write_document": "allow",
+        "tools_ask_reasoning_model": "allow"
+      }
+    },
+    "ReviewOpenAI": {
+      "prompt": "{file:./review_sysprompt_gpt54.md}",
+      "model": "openai-proxy/gpt-5.4",
+      "mode": "primary",
+      "permission": {
+        "*": "deny",
+        "tools_review_*": "allow",
+        "read": "allow",
+        "tools_cli_just_execute": "allow",
+        "tools_cli_ls": "allow",
+        "tools_cli_grep": "allow",
+        "tools_cli_glob": "allow",
+        "tools_thoughts_write_document": "allow",
+        "tools_ask_reasoning_model": "allow"
+      }
+    },
+    "DevtoolsClaude": {
+      "prompt": "{file:./devtools_sysprompt.md}",
+      "model": "anthropic/claude-opus-4-6",
+      "mode": "primary",
+      "permission": {
+        "playwriter_*": "allow"
+      }
+    },
+    "DevtoolsOpenAI": {
+      "prompt": "{file:./devtools_sysprompt_gpt54.md}",
+      "model": "openai-proxy/gpt-5.4",
+      "mode": "primary",
+      "permission": {
+        "playwriter_*": "allow"
+      }
+    },
+    "build": {
+      "disable": true
+    },
+    "plan": {
+      "disable": true
+    },
+    "general": {
+      "disable": true
+    },
+    "explore": {
+      "disable": true
+    }
+  },
+  "mcp": {
+    "tools": {
+      "type": "local",
+      "command": [
+        "/home/secemp9/.cargo/bin/agentic-mcp"
+      ],
+      "enabled": true
+    },
+    "orchestrator": {
+      "type": "local",
+      "command": [
+        "/home/secemp9/.cargo/bin/opencode-orchestrator-mcp"
+      ],
+      "enabled": true
+    },
+    "playwriter": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "playwriter@latest"
+      ],
+      "enabled": true
+    },
+    "goal": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/home/secemp9/.goal/mcp-server/goal_server.py"
+      ],
+      "enabled": true
+    }
+  },
+  "provider": {
+    "anthropic": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Anthropic (Proxy)",
+      "env": [
+        "ANTHROPIC_API_KEY"
+      ],
+      "options": {
+        "baseURL": "http://localhost:8317/v1"
+      },
+      "models": {
+        "claude-opus-4-6": {
+          "name": "Claude Opus 4.6"
+        },
+        "claude-sonnet-4-6": {
+          "name": "Claude Sonnet 4.6"
+        },
+        "claude-opus-4-5-20251101": {
+          "name": "Claude Opus 4.5"
+        },
+        "claude-sonnet-4-5-20250929": {
+          "name": "Claude Sonnet 4.5"
+        },
+        "claude-haiku-4-5-20251001": {
+          "name": "Claude Haiku 4.5"
+        }
+      }
+    },
+    "openai-proxy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenAI (Proxy)",
+      "env": [
+        "LOCAL_API_KEY"
+      ],
+      "options": {
+        "baseURL": "http://localhost:8317/v1"
+      },
+      "models": {
+        "gpt-5.4": {
+          "name": "GPT-5.4",
+          "reasoning": true,
+          "options": {
+            "reasoningEffort": "xhigh"
+          },
+          "variants": {
+            "medium": {
+              "reasoningEffort": "medium"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        }
+      }
+    }
+  },
+  "experimental": {
+    "mcp_timeout": 7200000
+  }
+}

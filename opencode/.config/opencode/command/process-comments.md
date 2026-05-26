@@ -1,0 +1,367 @@
+---
+description: Process GitHub PR review comments
+---
+
+# Process GitHub PR Review Comments
+
+**Input:** $1
+
+## User interaction convention
+
+When a step calls for presenting multiple independent choices to the user simultaneously, use the **question tool** with one question per item. This allows the user to review and decide on each item independently in a tabbed interface. Each question should have a short `header` (≤30 chars), a descriptive `question` with full context, and concise option labels. The recommended option should be listed first with `"(Recommended)"` appended to its label. The user always has the option to type a custom answer.
+
+## Process
+
+1. **Validate and parse the input:**
+   - If no input is provided, attempt to identify the PR for the current branch: `gh pr view --json number --jq '.number'`. If this succeeds, use the returned PR number → **PR-wide mode**. If this fails (no PR associated with the current branch, or not on a branch), inform the user: "No input provided and no PR found for the current branch. Provide a comment URL, PR URL, or PR number." **Stop.**
+   - If the input contains `/issues/` → **stop** and inform the user: "This appears to be an issue URL, not a PR review comment. Use `/process-issue` instead."
+   - If given a bare number, determine whether it refers to a PR: run `gh pr view <N> --json headRefName --jq '.headRefName'`. If the command succeeds, treat the number as a PR number (PR-wide mode). If the command fails, it is not a PR — inform the user and stop.
+   - If given a URL like `https://github.com/owner/repo/pull/123#discussion_r1234567890` or `https://github.com/owner/repo/pull/123/files#r1234567890`, extract the comment ID (the number after `r`) → **single-comment mode**
+   - If given a URL like `https://github.com/owner/repo/pull/123` (no comment fragment) or a bare number that resolved to a PR → **PR-wide mode**
+   - If given just a comment ID number (and it is not a PR number), use it directly → **single-comment mode**
+
+2. **Fetch comment data and branch context:**
+
+   Determine the repository owner/repo from the URL or from `gh repo view --json owner,name`.
+
+   **Single-comment mode:**
+   - Fetch the linked comment: `gh api repos/{owner}/{repo}/pulls/comments/{comment_id}`
+   - If the API returns 404, inform the user: "Comment not found — check the URL or ID." **Stop.**
+   - Extract the PR number from the comment's `pull_request_url` field
+   - Once the PR number is known, launch the following **in parallel**:
+     1. The GraphQL review-threads query (below) — this retrieves all threads with their resolved status and comment details, replacing the need for a separate REST "fetch all comments" call
+     2. PR metadata: `gh pr view {pr_number} --json headRefName,headRefOid`
+     3. Current local branch: `git branch --show-current`
+   - From the GraphQL results, identify the target thread by matching the linked comment's `databaseId` against the comment nodes. The GraphQL response groups comments by thread, replacing REST-based `in_reply_to_id` thread-building.
+
+   **PR-wide mode:**
+   - Launch the following **in parallel**:
+     1. The GraphQL review-threads query (below)
+     2. PR metadata: `gh pr view {pr_number} --json headRefName,headRefOid`
+     3. Current local branch: `git branch --show-current`
+   - Collect all unresolved threads with their comments
+
+   **GraphQL review-threads query** (used by both modes):
+
+      ```bash
+      gh api graphql -f query='
+        query($owner: String!, $repo: String!, $pr: Int!) {
+          repository(owner: $owner, name: $repo) {
+            pullRequest(number: $pr) {
+              reviewThreads(first: 100) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  isResolved
+                  comments(first: 100) {
+                    nodes { databaseId body author { login } path line originalLine }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ' -f owner={owner} -f repo={repo} -F pr={pr_number} --jq '
+        .data.repository.pullRequest.reviewThreads as $rt
+        | {
+            pageInfo: $rt.pageInfo,
+            threads: [
+              $rt.nodes | to_entries[]
+              | select(.value.isResolved == false)
+              | {
+                  thread_index: .key,
+                  num_comments: (.value.comments.nodes | length),
+                  comments: .value.comments.nodes
+                }
+            ]
+          }
+      '
+      ```
+
+      The `--jq` filter discards resolved threads before output, which avoids token-bloating from long bot comments on resolved threads. Full comment bodies are preserved for unresolved threads so that structured AI agent instructions from automated reviewers (CodeRabbit, Copilot, etc.) are not lost.
+
+      If `pageInfo.hasNextPage` is `true`, re-run the query with an `after: "<endCursor>"` argument on `reviewThreads` to fetch the next page. Repeat until all threads have been fetched.
+   - Collect all unresolved threads with their comments
+
+3. **Check thread status (single-comment mode only):**
+
+   In PR-wide mode, resolved threads were already filtered out in step 2 — skip this step.
+
+   Using the GraphQL results and PR metadata already fetched in step 2:
+
+   - Check whether the target thread is resolved by examining `isResolved` on the matched thread. If the target comment's `databaseId` is not found among the returned threads, paginate as described in step 2 until found or all threads are checked.
+   - If `isResolved` is `true`, inform the user: "This comment thread is marked as resolved. It may have already been addressed." Ask if they want to proceed anyway or stop.
+   - Check if the comment is outdated by comparing the comment's `commit_id` field (from the REST response in step 2) against the PR's `headRefOid` (from step 2's PR metadata). If they differ, inform the user: "This comment was made against commit `<short-sha>` but the PR head is now `<short-sha>` — the referenced code may have changed." Ask how they want to proceed with options: `"Proceed"`, `"Reject"`, `"Stop"`. If rejected, queue the targeted thread for a rejection reply and continue to step 5 so the user can still address other unresolved threads.
+   - If neither condition applies, continue silently.
+
+4. **Verify branch:**
+
+   Using the PR's `headRefName` and the local branch name already fetched in step 2:
+
+   - If the local branch name is empty (detached HEAD state), inform the user and **stop**.
+   - If `headRefName` and the local branch don't match:
+     - Check for uncommitted changes: `git status --porcelain`
+     - If the working copy is clean: inform the user of the mismatch and offer to check out the correct branch.
+     - If the working copy is dirty: inform the user of the mismatch **and** the uncommitted changes, and offer options: stash changes and switch, or stop so they can handle it manually.
+
+5. **Discover and select comments:**
+
+   **Prefetch optimization:** While presenting thread selections to the user (below), begin reading in the background the file contents referenced by all unresolved threads (using the `path` fields from the GraphQL results). These files will be needed for verification in step 7b regardless of which threads the user selects, and prefetching them during user decision-making overlaps I/O with wait time.
+
+   **Single-comment mode:**
+   - Using the PR comments already fetched in step 2 and the resolved-status data from step 3, identify other unresolved comment threads on the same PR.
+   - The originally-targeted thread is always included (no question for it).
+   - If other unresolved threads exist, use the **question tool** with one question per additional unresolved thread:
+      - `header`: `file:line` (truncated to 30 chars, e.g., `src/lib.rs:42`)
+      - `question`: file path, line range, first line of comment body, author
+      - `options`: `"Evaluate (Recommended)"`, `"Reject"`, `"Skip"`
+       - `multiple: false`
+     - Merge all threads the user selected "Evaluate" for into the working set alongside the original thread.
+    - If only one unresolved thread exists (the original), skip the question tool entirely.
+
+   **PR-wide mode:**
+    - Use the **question tool** with one question per unresolved thread:
+      - `header`: `file:line` (truncated to 30 chars)
+      - `question`: file path, line range, first line of comment body, author
+      - `options`: `"Evaluate (Recommended)"`, `"Reject"`, `"Skip"`
+       - `multiple: false`
+     - Collect all threads the user selected "Evaluate" for into the working set.
+
+   **Draft rejection replies:** After all selection choices have been collected, gather all rejected threads — both those rejected in this step and any queued for rejection from step 3. For each rejected thread, consider whether you have enough context to draft a suggested rejection reply. Use the **question tool** with one question per rejected thread:
+    - `header`: `file:line` (truncated to 30 chars)
+    - `question`: If a draft reply is available, present the full draft text and ask the user to accept or revise it. If no draft is possible, explain why (e.g., "I don't have enough context about why you want to reject this") and ask the user to provide the reply text.
+    - `options`: `"Accept draft (Recommended)"` (only if a draft was provided), `"Skip reply"`
+    - `multiple: false`
+    - The user may type a custom answer as the reply text or as revision guidance. If guidance is given, revise the draft and re-present in another round until accepted or skipped.
+
+   Rejected threads skip steps 6–9. Their approved rejection replies are queued for posting in step 10.
+
+   If the working set is empty and no threads were rejected, inform the user and **stop**. If the working set is empty but rejection replies were queued, skip to step 10 to post them.
+
+6. **Group comments:**
+   - The default is **no grouping** — each thread gets its own commit. Only group threads when one of the following clearly applies:
+     - **Same concrete issue in multiple places** — the comments describe the same specific change needed at multiple locations (e.g., "rename `get_val` to `get_value`" appearing in 3 files).
+     - **Interleaved resolutions** — fixing one comment necessarily touches code that another comment also addresses, so they cannot be resolved independently without conflicts.
+   - Do NOT group comments merely because they are in the same file, from the same reviewer, or about the same general topic.
+   - If there is only a single comment/thread total, skip the grouping presentation and proceed directly.
+   - If any multi-thread groups are proposed, present them using the question tool in two rounds:
+
+     **Round 1 — Group acceptance:** Use the **question tool** with one question per proposed group:
+      - `header`: brief group label (e.g., `Rename get_val`)
+      - `question`: which threads are in the group, why they're grouped, and the suggested primary comment
+      - `options`: `"Accept"`, `"Split into separate commits"`, `"Reject entire group"`, `"Skip entire group"`
+      - `multiple: false`
+
+      **Round 1b — Draft rejection replies** (only if any groups were rejected): For each rejected group, draft a rejection reply for the group's primary thread using the same approach as step 5's rejection reply drafting. Use the **question tool** with one question per rejected group:
+      - `header`: same group label as round 1
+      - `question`: If a draft reply is available, present the full draft text. If not, explain why and ask the user to provide the reply text.
+      - `options`: `"Accept draft (Recommended)"` (only if a draft was provided), `"Skip reply"`
+      - `multiple: false`
+      - The user may type a custom answer as the reply text or as revision guidance. If guidance is given, revise the draft and re-present in another round until accepted or skipped.
+
+      Rejected groups skip steps 7–9. Their approved rejection replies are queued for posting in step 10. If a rejected group contains multiple threads, the rejection reply is posted to the primary thread and secondary replies linking to the primary are posted to the remaining threads (handled in step 10).
+
+      **Round 2 — Primary comment selection** (only for accepted groups that contain multiple threads): Use the **question tool** with one question per such group:
+      - `header`: same group label as round 1
+      - `question`: "Which thread should be the primary comment for this group?"
+      - `options`: one option per thread in the group — `label`: `file:line`, `description`: first line of comment body. The agent's suggested primary should be listed first with `"(Recommended)"` appended.
+      - `multiple: false`
+
+      Skip round 2 entirely if no accepted group has multiple threads.
+
+   - Groups the user accepted become the working groups for step 7. Groups the user chose to split become individual single-thread groups. Rejected groups are excluded from implementation but their rejection replies are queued for step 10. Skipped groups are excluded from further processing entirely.
+
+7. **Process groups:**
+
+   Processing is split into four phases: pre-analyze all groups, batch the approach confirmations, resolve any discussions, then implement sequentially.
+
+   **Phase 1 — Pre-analyze all groups:**
+
+   For each group in order, perform steps 7a and 7b:
+
+   **7a. Understand the feedback:**
+   - Read the entire thread(s) in the group to understand the full context of the discussion.
+   - Pay special attention to the primary comment — it may indicate:
+     - The most recent or relevant feedback to address
+     - A specific decision or direction the user wants implemented
+     - A follow-up request after earlier discussion
+   - If a thread contains back-and-forth discussion, identify the current consensus or latest request.
+   - Note the file path and line range from each root comment's `path`, `line`, and `start_line` fields.
+   - Check all comments in the threads for structured prompts from automated review tools (CodeRabbit, Copilot, etc.) — these often include an "AI agent" or machine-readable instruction section. Use them as additional context.
+   - **Determine whether code changes are needed.** The feedback might be:
+     - A valid change request supported by verification → proceed with implementation
+     - Already addressed by a previous commit → no change needed
+     - Informational, a question, or praise → no change needed
+     - A claim that doesn't hold up under verification → no change needed (present the contradicting evidence and explain rationale)
+     - A valid issue but with a flawed proposed solution → proceed with an alternative approach (explain why)
+
+   **7b. Verify the feedback:**
+
+   Launch a subagent for each group in parallel to perform verification. Each subagent should:
+
+   - Read the relevant file(s) mentioned in the comments.
+   - Understand the surrounding code and its purpose.
+   - **Verify the claimed issue exists:** If the reviewer claims something is a bug, incorrect, inefficient, or problematic — investigate whether that's actually true. Examine code behavior, not just code text. Look for tests that exercise the code path, trace the logic, and check actual behavior.
+   - **Verify the proposed fix is valid:** If the reviewer suggests a specific solution, assess whether it actually solves the identified problem. Check that it doesn't introduce new bugs, doesn't break the API contract, and handles edge cases.
+   - **Check for unintended side effects:** Identify callers, related code paths, and dependent logic. Assess whether the proposed change could break them.
+   - **Verify the reviewer understands the context:** Check if the reviewer might be missing information that changes the validity of their feedback — e.g., code in other files they didn't see, project constraints, or intentionally unusual behavior with a reason behind it.
+   - **Check consistency with codebase:** Verify the suggested approach aligns with existing patterns, conventions, and style in the project.
+
+   Build a **verification summary** for each group containing:
+   - Evidence supporting or contradicting the reviewer's claims
+   - Assessment of the proposed solution's validity
+   - Risks or concerns identified (e.g., potential breakage, edge cases)
+   - Confidence level: **high** (clear evidence either way), **medium** (reasonable assessment but some uncertainty), or **low** (insufficient information to verify)
+   - Recommended action: proceed as suggested, proceed with modifications, or decline with explanation
+
+   **Phase 2 — Batch approach confirmation:**
+
+   After all groups have been verified, use the **question tool** with one question per group:
+   - `header`: brief group label (e.g., `Error context`)
+   - `question`: Include all of the following:
+     - **Reviewer's claim:** What the reviewer is asserting or requesting
+     - **Verification findings:** Evidence that supports or contradicts the claim. Be specific — cite code, test results, or logic that informed the assessment. If the reviewer appears to have misunderstood something, explain what they missed.
+     - **Confidence:** High, medium, or low
+     - **Recommendation:** Intended resolution (proceed as suggested, proceed with modifications, or decline) with rationale
+     - **Original comment URL(s)** for full context
+   - `options`: When verification supports the reviewer's claim, use `"Proceed (Recommended)"`, `"Reject"`, `"Skip"`, `"Discuss"`. When verification contradicts the claim, use `"Reject (Recommended)"`, `"Skip"`, `"Proceed anyway"`, `"Discuss"`.
+   - `multiple: false`
+
+   If there is only a single group, still use the question tool — the user should review verification findings and confirm before implementation begins.
+
+   **Phase 2b — Draft rejection replies** (only if any groups were rejected): For each rejected group, draft a rejection reply using the verification findings as context. Use the **question tool** with one question per rejected group:
+   - `header`: brief group label
+   - `question`: Present the full draft rejection reply, which should reference the specific verification findings (e.g., contradicting evidence, why the proposed change is unnecessary, or why an alternative approach is preferred).
+   - `options`: `"Accept draft (Recommended)"`, `"Skip reply"`
+   - `multiple: false`
+   - The user may type a custom answer as the reply text or as revision guidance. If guidance is given, revise the draft and re-present in another round until accepted or skipped.
+
+   Rejected groups skip Phase 4 (implementation). Their approved rejection replies are queued for posting in step 10.
+
+   **Phase 3 — Resolve discussions:**
+
+   For any group the user marked "Discuss": engage in conversation with the user to clarify direction. Handle discussion groups in their original order. Once each discussion is resolved, the group becomes either "Proceed" (with an updated approach), "Reject" (draft a rejection reply as in Phase 2b), or "Skip".
+
+   All discussions must be resolved before any implementation begins. The discussion phase may involve reading code, running experiments, or building context across multiple groups — after discussions conclude, return to Phase 4 and follow the sequential implementation protocol strictly. Resist the temptation to batch-implement based on accumulated cross-group context.
+
+   **Phase 4 — Implement sequentially:**
+
+   For each group marked "Proceed", in original order, perform steps 7d through 7g. **Implementation must be strictly sequential: complete 7d through 7g (including the commit) for each group before starting the next.** Do not begin implementing a subsequent group until the current group's changes are committed. This is especially important when multiple groups touch the same file — interleaving edits and trying to split them into separate commits after the fact is error-prone.
+
+   **7d. Implement the fix:**
+   - Make the requested changes following the comment's guidance and the confirmed approach.
+   - Ensure changes are consistent with the codebase style and conventions.
+
+   **7e. Verify changes:**
+   - Run `git diff` (full diff, not just `--name-only`) and confirm the changes correspond only to the current group's scope. Check for changes belonging to other groups that may have leaked into the working tree — especially when multiple groups touch the same file. If unrelated changes are present, stash or revert them before proceeding to commit. If unexpected files appear, flag them to the user.
+   - Ask the user: "Would you like me to run any tests or checks before committing?"
+   - If yes, run them. If failures occur, show results and let the user decide how to proceed.
+
+   **7f. Confirm changes:**
+   - Show the changes: run `git diff` to display all modifications.
+   - Ask if the user is satisfied and ready to commit.
+   - If no, leave the changes in the working directory for manual review or further editing. The user may ask for adjustments or choose to skip this group.
+
+   **7g. Commit (skip if no code changes):**
+   - Stage the changed files.
+   - Commit with message format:
+
+     ```text
+     review comment: <brief summary>
+
+     <description of changes made to address the feedback>
+
+     <primary-comment-url>
+     ```
+
+   - Record the commit SHA for this group: `git rev-parse HEAD`. This will be used in steps 9 and 10.
+
+8. **Pre-push verification:**
+
+   Before pushing, run the project's automated checks to ensure the changes don't break anything. Launch all configured checks **in parallel** (they are independent):
+
+   - The project's test suite
+   - The type checker (if configured)
+   - The linter (if configured)
+
+   If all checks pass, proceed to push.
+
+   If any checks fail:
+   - Show the failure output to the user.
+   - Identify which commit(s) likely caused the failure, if determinable.
+   - Ask the user how to proceed:
+     - `"Fix the issues"` — work with the user to resolve failures, then re-run checks
+     - `"Revert specific commit(s)"` — undo the problematic change(s) and re-run checks
+     - `"Push anyway (not recommended)"` — proceed despite failures, with a warning that CI will likely fail
+   - Do not proceed to push until checks pass or the user explicitly chooses to push anyway.
+
+9. **Push:**
+
+   After all groups have been processed and committed, push once to the remote branch.
+
+   - `REPO=$(gh repo view --json owner,name --jq '.owner.login + "/" + .name')`
+   - Push to the remote branch.
+   - If the push is rejected, show the error output and ask the user how to proceed (e.g., pull and retry, force push, or stop).
+
+10. **Reply to comments:**
+
+   After the push, draft and post replies for all groups — both implementation replies (for groups that were implemented) and rejection replies (for groups/threads that were rejected at steps 5, 6, or 7).
+
+   **10a. Draft all implementation replies:**
+   - For each implemented group, build the commit URL from the SHA recorded in step 7g: `https://github.com/${REPO}/commit/${COMMIT_SHA}`
+   - For each implemented group, draft a **primary reply** for the primary comment's thread: a brief, conversational explanation of what changes were made (or why no change was needed), including a link to the commit if applicable.
+   - For each implemented group with multiple threads, draft **secondary replies** for the remaining threads: a shorter message linking to the commit. For example: "Addressed in [`abc1234`](commit-url)." (The primary reply URL will be added after the primary is posted.)
+
+   Rejection replies were already drafted and approved at the point of rejection (steps 5, 6, or 7). They do not need to be re-drafted here.
+
+   **10b. Review and approve replies:**
+
+   Use an iterative multi-question cycle to review and refine all draft replies. This includes both implementation replies drafted in 10a **and** previously-approved rejection replies (giving the user a final unified view before posting).
+
+   1. Use the **question tool** with one question per draft reply:
+      - `header`: `file:line` of the target thread (truncated to 30 chars)
+      - `question`: the full draft reply text, marked as primary, secondary, or rejection, with target info (group, thread, file:line)
+      - `options`: `"Post as-is (Recommended)"`, `"Skip"`
+      - `multiple: false`
+      - The user may also type a custom answer as **guidance for revision** — instructions for how to change the reply (e.g., "make it shorter", "mention the performance impact", "don't link the commit"). This is guidance, not necessarily verbatim replacement text.
+
+   2. For any reply where the user provided revision guidance: revise the draft based on the guidance.
+
+   3. Present **only the revised replies** in another multi-question round with the same structure (`"Post as-is (Recommended)"` / `"Skip"` + custom guidance for further revision).
+
+   4. Repeat steps 2–3 until all remaining replies are either approved ("Post as-is") or skipped.
+
+   **10c. Post replies in batches:**
+
+   Post replies in three sequential batches. Within each batch, post all replies **in parallel** (each targets an independent thread):
+
+   - **Batch 1: Primary replies.** Post all approved **primary replies** (implementation), each to the **root comment ID** of its thread:
+
+     ```bash
+     gh api repos/{owner}/{repo}/pulls/{pull_number}/comments \
+       -f body="<primary reply text>" \
+       -F in_reply_to={root_comment_id}
+     ```
+
+     Extract each primary reply's URL from the API response (`html_url` field). Wait for all primary replies to complete before starting batch 2.
+
+   - **Batch 2: Secondary replies.** Post all approved **secondary replies** (implementation) in parallel, updating each to include the now-available primary reply URL. For example: "Addressed in [`abc1234`](commit-url) — see [this reply](primary-reply-url) for details."
+
+     ```bash
+     gh api repos/{owner}/{repo}/pulls/{pull_number}/comments \
+       -f body="<secondary reply text>" \
+       -F in_reply_to={root_comment_id_of_this_thread}
+     ```
+
+   - **Batch 3: Rejection replies.** Post all approved **rejection replies** in parallel, each to the **root comment ID** of its thread. Rejection replies have no commit link. For rejected groups with multiple threads, post the primary rejection reply first (as its own sub-batch), extract its URL, then post secondary rejection replies in parallel to the remaining threads linking to the primary. For example: "See [this reply](primary-rejection-reply-url) for details on why we declined this change."
+
+   - If a primary reply was skipped but its secondary replies were approved, post the secondary replies as standalone (with commit link only for implementation replies, no primary reply link).
+   - For any reply the user skipped, do not post it. The commits are already pushed; the user can reply manually.
+
+## Error handling
+
+These principles apply across all steps:
+
+- **Transient errors** (HTTP 5xx, 429 rate limits, network timeouts): retry up to 3 times with a brief pause between attempts before reporting the failure to the user.
+- **Authentication/permission errors** (401, 403): inform the user and stop — this likely needs manual intervention such as re-authentication or adjusting token scopes.
+- **Not found errors** (404): inform the user with context about what was not found (comment, PR, repository) and stop.
+- **Unexpected errors:** show the full error output and ask the user how to proceed.
